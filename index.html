@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A bouquet for you</title>
+<style>
+  :root { color-scheme: dark; font-family: "Courier New", monospace; background: #100b13; }
+  body { margin: 0; min-height: 100dvh; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .dedication {
+    position: fixed;
+    left: 50%;
+    bottom: var(--note-bottom, 6%);
+    transform: translateX(-50%);
+    width: min(34rem, calc(100% - 36px));
+    text-align: center;
+  }
+  textarea {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    resize: none;
+    border: 0;
+    border-radius: 3px;
+    padding: 6px 8px;
+    background: transparent;
+    color: #d9a5b7;
+    font: 13px/1.6 "Courier New", monospace;
+    text-align: center;
+    field-sizing: content;
+    min-height: 2.3em;
+    max-height: 5.8em;
+  }
+  textarea:focus-visible { outline: 1px solid #9f677f; }
+</style>
+</head>
+<body>
+<canvas id="bouquet" role="img" aria-label="A rotating ASCII bouquet of roses, daisies and lavender in dusty pink paper, surrounded by tiny stars, hearts and ASCII butterflies"></canvas>
+<div class="dedication">
+  <textarea id="dedication" aria-label="Edit dedication" title="Edit dedication" rows="2" maxlength="160">I hope these flowers make you smile. ♡</textarea>
+</div>
+<script>
+"use strict";
+
+const canvas = document.querySelector("#bouquet");
+const context = canvas.getContext("2d", { alpha: false });
+const backdrop = document.createElement("canvas");
+const sky = backdrop.getContext("2d", { alpha: false });
+const params = new URLSearchParams(location.search);
+const dedication = document.querySelector("#dedication");
+const recipient = params.get("name");
+const message = params.get("msg") ?? dedication.value;
+dedication.value = (recipient ? message + " — " + recipient : message).slice(0, dedication.maxLength);
+
+const TAU = 2 * Math.PI;
+const TURN_SECONDS = 14;
+const RAMP = " .:-=+*#%@";
+const LEVELS = 32;
+const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
+const norm = vector => {
+  const length = Math.hypot(...vector);
+  return vector.map(value => value / length);
+};
+const cross = ([x, y, z], [a, b, c]) => [y * c - z * b, z * a - x * c, x * b - y * a];
+
+const materials = {
+  red:     [[62, 8, 25], [210, 29, 68], [255, 119, 137]],
+  pink:    [[83, 25, 51], [222, 84, 135], [255, 181, 201]],
+  white:   [[72, 52, 70], [203, 176, 193], [255, 240, 231]],
+  yellow:  [[79, 43, 14], [214, 149, 34], [255, 232, 130]],
+  pollen:  [[78, 42, 17], [180, 105, 35], [255, 199, 88]],
+  purple:  [[41, 22, 63], [137, 83, 183], [220, 172, 249]],
+  green:   [[17, 34, 25], [51, 105, 70], [145, 170, 105]],
+  stem:    [[24, 41, 25], [78, 112, 53], [179, 169, 91]],
+  paper:   [[58, 27, 45], [159, 96, 121], [242, 182, 190]],
+  lining:  [[51, 22, 39], [122, 54, 84], [196, 117, 142]],
+  ribbon:  [[81, 18, 42], [198, 59, 105], [255, 162, 180]]
+};
+
+const palette = [];
+const glyphs = [];
+const materialOffset = {};
+for (const [name, [dark, middle, light]] of Object.entries(materials)) {
+  materialOffset[name] = palette.length;
+  for (let i = 0; i < LEVELS; i++) {
+    const brightness = i / (LEVELS - 1);
+    const from = brightness < 0.57 ? dark : middle;
+    const to = brightness < 0.57 ? middle : light;
+    const blend = brightness < 0.57 ? brightness / 0.57 : (brightness - 0.57) / 0.43;
+    const rgb = from.map((channel, j) => Math.round(channel + (to[j] - channel) * blend));
+    palette.push("rgb(" + rgb.join(",") + ")");
+    glyphs.push(RAMP[Math.round(brightness * (RAMP.length - 1))]);
+  }
+}
+
+// Model-space samples carry position, material, brightness and a horizontal light normal.
+const model = [];
+function sample(x, y, z, material, brightness, nx = 0, nz = 0) {
+  model.push(x * 1.10, y, z * 1.10, materialOffset[material], brightness, nx, nz);
+}
+
+function surface(center, axis, material) {
+  const normal = norm(axis);
+  const right = norm(cross(Math.abs(normal[1]) > 0.94 ? [0, 0, -1] : [0, 1, 0], normal));
+  const up = cross(normal, right);
+  return (u, v, w, light, edge = 0) => {
+    const nx = normal[0] * 0.65 + right[0] * edge;
+    const nz = normal[2] * 0.65 + right[2] * edge;
+    sample(
+      center[0] + u * right[0] + v * up[0] + w * normal[0],
+      center[1] + u * right[1] + v * up[1] + w * normal[1],
+      center[2] + u * right[2] + v * up[2] + w * normal[2],
+      material, light, nx, nz
+    );
+  };
+}
+
+function bulb(center, axis, radius, thickness, material, light) {
+  const point = surface(center, axis, material);
+  const rings = Math.max(8, Math.ceil(radius * 62));
+  for (let j = 0; j <= rings; j++) {
+    const latitude = Math.PI * j / rings;
+    const ring = radius * Math.sin(latitude);
+    const count = Math.max(1, Math.ceil(TAU * ring / 0.029));
+    for (let i = 0; i < count; i++) {
+      const theta = TAU * (i + (j % 2) * 0.5) / count;
+      point(ring * Math.cos(theta), ring * Math.sin(theta), thickness * Math.cos(latitude),
+        light + 0.24 * Math.cos(latitude) + 0.03 * Math.sin(i * 17 + j * 11), Math.cos(theta) * 0.25);
+    }
+  }
+}
+
+function rose(center, radius, material, phase) {
+  const [x, , z] = center;
+  const axis = [x * 0.51, 0.69, z * 0.72 + 0.14];
+  bulb(center, axis, radius * 0.77, radius * 0.60, material, 0.40);
+  const point = surface(center, axis, material);
+  const whorls = [
+    [9, 0.98, 0.02, 0.30],
+    [7, 0.76, 0.23, 0.40],
+    [5, 0.54, 0.42, 0.56],
+    [4, 0.33, 0.56, 0.65],
+    [3, 0.18, 0.64, 0.73]
+  ];
+
+  whorls.forEach(([count, reach, base, light], layer) => {
+    for (let petal = 0; petal < count; petal++) {
+      const angle = phase + layer * 1.21 + TAU * petal / count;
+      const end = reach * (1 + 0.08 * Math.sin(petal * 4.1 + layer));
+      const steps = Math.max(13, Math.ceil(end * radius * 51));
+      for (let j = 0; j <= steps; j++) {
+        const t = j / steps;
+        const width = (0.24 + 0.78 * Math.sin(t * 1.95)) * Math.PI / count * 1.36;
+        const radial = end * (0.24 + 0.76 * Math.sin(t * 1.63));
+        const across = Math.max(8, Math.ceil(radial * radius * width * 93));
+        for (let i = 0; i <= across; i++) {
+          const s = 2 * i / across - 1;
+          const a = angle + s * width + 0.52 * (1 - t);
+          const r = radius * radial * (1 - 0.15 * s * s + 0.018 * Math.cos(s * 9 + petal));
+          const curl = 0.51 * Math.sin(t * 1.95) - 0.16 * t ** 6;
+          const h = radius * (base + end * (curl + 0.16 * s * s + 0.07 * s));
+          const rim = 0.28 * t ** 7;
+          const shade = light - 0.13 * (1 - t) + rim - 0.12 * s * s +
+            0.033 * Math.sin(a * 23 + t * 8 + phase) + 0.019 * Math.sin(i * 19 + j * 7);
+          point(r * Math.cos(a), r * Math.sin(a), h, shade, s * 0.31);
+        }
+      }
+    }
+  });
+}
+
+function daisy(center, radius, material, phase) {
+  const [x, , z] = center;
+  const axis = [x * 0.41, 0.76, z * 0.68 + 0.17];
+  const point = surface(center, axis, material);
+  const petals = material === "yellow" ? 12 : 10;
+  for (let petal = 0; petal < petals; petal++) {
+    const angle = phase + TAU * petal / petals;
+    const reach = 0.91 + 0.09 * Math.sin(petal * 3.63);
+    const steps = Math.ceil(radius * 45);
+    for (let j = 0; j <= steps; j++) {
+      const t = j / steps;
+      const along = radius * (0.18 + reach * 0.82 * t);
+      const width = radius * (0.018 + 0.17 * Math.sin(Math.PI * t ** 1.3) ** 0.73);
+      const across = Math.max(2, Math.ceil(width * 108));
+      for (let i = 0; i <= across; i++) {
+        const s = 2 * i / across - 1;
+        const lateral = s * width;
+        const height = radius * (0.29 * Math.sin(t * 2.3) - 0.18 * t * t - 0.13 * s * s * t);
+        const light = 0.49 + 0.36 * Math.sin(t * 2.05) - 0.14 * s * s + 0.034 * Math.cos(s * 14);
+        point(along * Math.cos(angle) - lateral * Math.sin(angle),
+          along * Math.sin(angle) + lateral * Math.cos(angle), height, light, s * 0.38);
+      }
+    }
+  }
+  bulb(center, axis, radius * 0.278, radius * 0.23, "pollen", 0.59);
+}
+
+function tube(from, to, radius, material, light) {
+  const steps = Math.ceil(Math.hypot(...to.map((v, i) => v - from[i])) / 0.021);
+  for (let j = 0; j <= steps; j++) {
+    const t = j / steps;
+    const [x, y, z] = from.map((value, i) => value + (to[i] - value) * t);
+    for (let i = 0; i < 12; i++) {
+      const angle = i * TAU / 12;
+      const side = Math.cos(angle);
+      sample(x + radius * side, y, z + radius * Math.sin(angle), material,
+        light + 0.06 * side + 0.025 * Math.sin(j * 2), side, Math.sin(angle));
+    }
+  }
+}
+
+function leaf(start, end, width, roll) {
+  const [x, y, z] = start;
+  const [dx, dy, dz] = end.map((v, i) => v - start[i]);
+  const [sx, , sz] = norm([dz, 0, -dx]);
+  for (let j = 0; j <= 57; j++) {
+    const t = j / 57;
+    const half = width * Math.sin(Math.PI * t) ** 0.86;
+    for (let i = -15; i <= 15; i++) {
+      const s = i / 15;
+      const side = s * half * (1 + 0.06 * Math.sin(t * 50));
+      const vein = Math.abs(i) <= 1 ? 0.16 : 0.036 * Math.cos(t * 54 - Math.abs(s) * 9);
+      sample(x + dx * t + sx * side,
+        y + dy * t + 0.14 * Math.sin(Math.PI * t) - 0.30 * half * s * s + side * roll,
+        z + dz * t + sz * side, "green",
+        0.46 + vein - 0.11 * Math.abs(s) + 0.06 * Math.sin(t * 5), sx * s, sz * s);
+    }
+  }
+}
+
+function sprig(tip, phase) {
+  const [x, y, z] = tip;
+  const base = [x * 0.48, 0.12, z * 0.48];
+  tube(base, tip, 0.034, "stem", 0.42);
+  for (let layer = 0; layer < 10; layer++) {
+    const t = 0.53 + layer * 0.051;
+    const width = 0.15 * (1.16 - layer * 0.079);
+    for (let bud = 0; bud < 3; bud++) {
+      const a = phase + layer * 1.88 + bud * TAU / 3;
+      const p = base.map((value, i) => value + (tip[i] - value) * t);
+      p[0] += Math.cos(a) * width;
+      p[2] += Math.sin(a) * width;
+      p[1] += 0.025 * Math.sin(a * 2);
+      bulb(p, [Math.cos(a) * 0.6, 1, Math.sin(a) * 0.6], width * 0.73, width * 0.95,
+        "purple", 0.51 + layer * 0.025);
+    }
+  }
+  bulb(tip, [0, 1, 0], 0.055, 0.08, "purple", 0.80);
+}
+
+function wrapper() {
+  // Two overlapping sheets share the neck. Their mouths and creases are staggered.
+  const sheets = [
+    [-0.37, TAU + 0.04, 0, "lining"],
+    [0.46, TAU - 0.15, 0.075, "paper"]
+  ];
+  for (const [start, span, offset, material] of sheets) {
+    for (let i = 0; i <= 280; i++) {
+      const a = start + span * i / 280;
+      const waves = Math.cos(5 * a + 0.65);
+      const fold = 1 - 2 * Math.acos(waves) / Math.PI;
+      const height = 0.08 + 0.26 * Math.sin(a * 2 + 0.2) + 0.19 * fold +
+        0.21 * Math.cos(a - 1.2) + (material === "lining" ? 0.33 : 0);
+      for (let j = 0; j <= 104; j++) {
+        const t = j / 104;
+        const r = 0.23 + (1.61 + offset + 0.16 * fold) * t ** 0.93;
+        const lip = j > 101 ? 0.15 : 0;
+        const seam = i < 3 || i > 277 ? 0.20 : 0;
+        const light = 0.46 + 0.14 * fold + 0.06 * Math.cos(a * 3 - 0.2) + lip + seam +
+          0.035 * Math.sin(a * 37 + j * 0.26);
+        sample(r * Math.cos(a), -2.43 + (2.43 + height) * t, r * 0.83 * Math.sin(a),
+          material, light, Math.cos(a + 0.42 * Math.sin(a * 5)), Math.sin(a + 0.42 * Math.sin(a * 5)));
+      }
+    }
+  }
+
+  for (let i = 0; i < 7; i++) {
+    const a = i * TAU / 7;
+    tube([Math.cos(a) * 0.21, -3.01 + 0.09 * Math.sin(i * 8), Math.sin(a) * 0.18],
+      [Math.cos(a) * 0.11, -2.16, Math.sin(a) * 0.10], 0.041, "stem", 0.55);
+  }
+
+  for (let i = 0; i < 118; i++) {
+    const a = i * TAU / 118;
+    for (let j = 0; j <= 13; j++) {
+      const r = 0.31 + 0.01 * Math.sin(j * 0.35);
+      sample(r * Math.cos(a), -2.49 + j * 0.014 + 0.024 * Math.sin(a * 3), r * 0.88 * Math.sin(a),
+        "ribbon", 0.52 + 0.15 * Math.cos(j * 0.64), Math.cos(a), Math.sin(a));
+    }
+  }
+}
+
+wrapper();
+
+const flowers = [
+  // x, y, z, radius, color, phase
+  [-0.69, 0.83, 1.43, 0.80, "red", 0.4],
+  [ 0.72, 1.17, 1.28, 0.74, "pink", 1.6],
+  [-1.47, 1.49, 0.69, 0.73, "pink", 2.3],
+  [ 0.11, 2.14, 0.23, 0.69, "red", 1.0],
+  [-0.63, 1.38,-1.31, 0.76, "pink", 2.6],
+  [ 0.88, 0.91,-1.39, 0.83, "red", 0.3],
+  [ 1.85, 0.54, 0.58, 0.69, "white", 0.2],
+  [-1.85, 0.46, 0.31, 0.67, "yellow", 0.4],
+  [ 1.32, 1.77,-0.47, 0.63, "yellow", 0.4],
+  [-1.49, 0.87,-0.84, 0.58, "white", 0.0],
+  [-0.72, 2.07,-0.54, 0.52, "white", 1.1],
+  [ 0.16, 0.50, 1.77, 0.58, "white", 0.3],
+  [ 1.65, 0.43,-0.73, 0.53, "pink", 1.3],
+  [-0.23, 0.49,-1.83, 0.56, "yellow", 0.5]
+];
+for (const [x, y, z, radius, material, phase] of flowers) {
+  tube([x * 0.14, -1.99, z * 0.14], [x, y, z], 0.042, "stem", 0.53);
+  const bloom = material === "red" || material === "pink" ? rose : daisy;
+  bloom([x, y, z], radius, material, phase);
+}
+for (let i = 0; i < 13; i++) {
+  const a = i * TAU / 13;
+  const r = 1.84 + 0.69 * Math.sin(i * 2.38) ** 2;
+  leaf([0.42 * Math.cos(a), -0.36, 0.38 * Math.sin(a)],
+    [r * Math.cos(a), 0.63 + 0.43 * Math.sin(i * 3.22), r * 0.85 * Math.sin(a)],
+    0.26 + 0.08 * Math.sin(i * 2.1), 0.69 * Math.cos(i * 1.44));
+}
+for (const [start, end, width, roll] of [
+  [[-0.6, 0.35, 0.72], [-1.95, 1.98, 0.62], 0.26, -0.8],
+  [[0.3, 0.25, 0.46], [1.94, 1.72, 0.79], 0.31, 0.63],
+  [[-0.2, 0.37,-0.88], [-1.37, 2.45,-0.83], 0.22, -0.6],
+  [[0.3, 0.46,-0.65], [1.48, 2.35,-1.26], 0.24, 0.6],
+  [[0.2,-0.39, 0.81], [-0.46, 0.55, 2.01], 0.23, -0.6],
+  [[-0.2, 0.08,-0.62], [0.4, 1.50,-1.98], 0.33, 0.75]
+]) leaf(start, end, width, roll);
+sprig([-1.42, 3.26, 0.14], 1);
+sprig([ 1.22, 3.44,-0.38], 2);
+sprig([ 0.16, 3.15,-1.24], 3);
+sprig([-2.02, 2.52,-0.51], 4);
+sprig([ 1.95, 2.55, 0.72], 5);
+
+const points = Float32Array.from(model);
+model.length = 0;
+
+let width, height, dpr, cols, rows, cellWidth, cellHeight, gridX, gridY, scale;
+let depth, colors, bouquetFont, butterflyFont, butterflySize, butterflySpacing;
+const tilt = 0.21;
+const pitchCos = Math.cos(tilt);
+const pitchSin = Math.sin(tilt);
+
+function drawBackdrop() {
+  sky.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const centerX = width / 2;
+  const centerY = height / 2;
+  sky.fillStyle = "#100b13";
+  sky.fillRect(0, 0, width, height);
+
+  const bloomLight = sky.createRadialGradient(centerX, centerY - scale * 0.52, 0,
+    centerX, centerY - scale * 0.52, scale * 4.4);
+  bloomLight.addColorStop(0, "#301824");
+  bloomLight.addColorStop(0.46, "#221323");
+  bloomLight.addColorStop(1, "rgba(20, 13, 23, 0)");
+  sky.fillStyle = bloomLight;
+  sky.fillRect(0, 0, width, height);
+
+  const paperLight = sky.createRadialGradient(centerX + scale * 0.65, centerY + scale * 1.83, 0,
+    centerX + scale * 0.65, centerY + scale * 1.83, scale * 3.4);
+  paperLight.addColorStop(0, "rgba(111, 44, 63, 0.21)");
+  paperLight.addColorStop(1, "rgba(111, 44, 63, 0)");
+  sky.fillStyle = paperLight;
+  sky.fillRect(0, 0, width, height);
+
+  const blueLight = sky.createRadialGradient(centerX - scale * 2.8, centerY - scale * 2.64, 0,
+    centerX - scale * 2.8, centerY - scale * 2.64, scale * 3.25);
+  blueLight.addColorStop(0, "rgba(96, 73, 130, 0.20)");
+  blueLight.addColorStop(1, "rgba(96, 73, 130, 0)");
+  sky.fillStyle = blueLight;
+  sky.fillRect(0, 0, width, height);
+
+  let seed = 741;
+  function random() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  }
+
+  const skyWidth = Math.min(width * 0.94, scale * 13.8);
+  const skyHeight = Math.min(height * 0.90, scale * 8.65);
+  sky.textAlign = "center";
+  sky.textBaseline = "middle";
+  for (let i = 0; i < 65; i++) {
+    const x = Math.round(centerX + (random() - 0.5) * skyWidth);
+    const y = Math.round(centerY + (random() - 0.5) * skyHeight);
+    const light = random();
+    const accent = i % 11 === 0;
+    sky.globalAlpha = accent ? 0.42 + light * 0.29 : 0.15 + light * 0.31;
+    sky.fillStyle = accent ? "#efd5ae" : i % 3 === 0 ? "#edb9c6" : "#d5c6e4";
+    if (accent) {
+      sky.font = "9px monospace";
+      sky.fillText("+", x, y);
+      sky.globalAlpha *= 0.32;
+      sky.fillRect(x - 4, y, 1, 1);
+      sky.fillRect(x + 4, y, 1, 1);
+    } else {
+      const size = light > 0.9 ? 1.5 : 0.85;
+      sky.fillRect(x, y, size, size);
+    }
+  }
+
+  sky.fillStyle = "#ed8dab";
+  for (const [x, y, size, opacity] of [
+    [-0.41, -0.28, 9, 0.65], [0.39, -0.36, 7, 0.78],
+    [-0.45, 0.13, 8, 0.71], [0.45, 0.18, 10, 0.64],
+    [-0.30, 0.36, 7, 0.49], [0.26, 0.39, 8, 0.58]
+  ]) {
+    sky.globalAlpha = opacity;
+    sky.font = size + "px monospace";
+    sky.fillText("♥", Math.round(centerX + x * skyWidth), Math.round(centerY + y * skyHeight));
+  }
+  sky.globalAlpha = 1;
+}
+
+const butterfly = [
+  " .--. .--. ",
+  String.raw`(    \|/    )`,
+  String.raw` '.  /|\  .' `,
+  "   '-. .-'   "
+];
+
+const butterflyPaths = [
+  [-1, -3.63, 0.4, "#d8b1ef"],
+  [1, 1.64, 2.8, "#ec9bb6"]
+];
+
+function drawButterflies(seconds) {
+  const spread = Math.min(width * 0.40, scale * 3.65, width / 2 - butterflySpacing * 6 - scale * 0.14);
+  context.font = butterflyFont;
+  for (const [side, vertical, phase, wingColor] of butterflyPaths) {
+    const t = seconds * 0.65 + phase;
+    const x = width / 2 + side * spread + Math.cos(t) * scale * 0.14;
+    const y = height / 2 + vertical * scale + Math.sin(t * 1.4) * scale * 0.11;
+    const flap = 0.66 + 0.34 * Math.sin(seconds * 5.2 + phase) ** 2;
+    for (let row = 0; row < butterfly.length; row++) {
+      const line = butterfly[row];
+      for (let col = 0; col < line.length; col++) {
+        const glyph = line[col];
+        if (glyph === " ") continue;
+        context.fillStyle = glyph === "|" ? "#f1caaf" : wingColor;
+        context.globalAlpha = glyph === "." || glyph === "'" ? 0.64 : 0.91;
+        context.fillText(glyph,
+          Math.round((x + (col - (line.length - 1) / 2) * butterflySpacing * flap) * dpr) / dpr,
+          Math.round((y + row * butterflySize * 0.85) * dpr) / dpr);
+      }
+    }
+  }
+  context.globalAlpha = 1;
+}
+
+function resize() {
+  const box = canvas.getBoundingClientRect();
+  width = box.width;
+  height = box.height;
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  backdrop.width = canvas.width = Math.round(width * dpr);
+  backdrop.height = canvas.height = Math.round(height * dpr);
+  context.setTransform(dpr, 0, 0, dpr, 0, 0);
+  scale = Math.min(width / 6.2, height / 8.7, 110);
+  const fontSize = Math.max(5, scale * 0.123);
+  bouquetFont = "bold " + fontSize.toFixed(2) + 'px "Courier New", monospace';
+  butterflySize = clamp(scale * 0.10, 6, 10);
+  butterflyFont = "bold " + butterflySize.toFixed(2) + 'px "Courier New", monospace';
+  context.font = butterflyFont;
+  butterflySpacing = context.measureText("M").width;
+  context.font = bouquetFont;
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  cellWidth = context.measureText("@").width;
+  cellHeight = fontSize * 0.91;
+  cols = Math.ceil(Math.min(width, scale * 6.2) / cellWidth);
+  rows = Math.ceil(Math.min(height, scale * 7.75) / cellHeight);
+  gridX = (width - cols * cellWidth) / 2;
+  gridY = (height - rows * cellHeight) / 2 - scale * 0.12;
+  depth = new Float64Array(cols * rows);
+  colors = new Uint16Array(depth.length);
+  const style = document.documentElement.style;
+  style.setProperty("--note-bottom", Math.max(12, height / 2 - scale * 4.20 - 12) + "px");
+  drawBackdrop();
+}
+
+function draw(seconds) {
+  const angle = TAU * (seconds % TURN_SECONDS) / TURN_SECONDS;
+  const cosine = Math.cos(angle);
+  const sine = Math.sin(angle);
+  const bob = 0.061 * Math.sin(TAU * seconds / (TURN_SECONDS / 2));
+  const lightX = 0.105 * (-0.54 * cosine - 0.84 * sine);
+  const lightZ = 0.105 * (0.84 * cosine - 0.54 * sine);
+  depth.fill(-Infinity);
+
+  for (let i = 0; i < points.length; i += 7) {
+    const x = points[i];
+    const y = points[i + 1] + bob;
+    const z = points[i + 2];
+    const viewX = x * cosine + z * sine;
+    const turnedZ = z * cosine - x * sine;
+    const viewY = y * pitchCos - turnedZ * pitchSin;
+    const viewZ = turnedZ * pitchCos + y * pitchSin;
+    const perspective = scale * 13 / (13 - viewZ);
+    const col = Math.floor(cols / 2 + viewX * perspective / cellWidth);
+    const row = Math.floor(rows / 2 - viewY * perspective / cellHeight);
+    if (col < 0 || col >= cols || row < 0 || row >= rows) continue;
+    const cell = row * cols + col;
+    if (depth[cell] >= viewZ) continue;
+
+    depth[cell] = viewZ;
+    const nx = points[i + 5];
+    const nz = points[i + 6];
+    const light = nx * lightX + nz * lightZ;
+    const brightness = clamp(points[i + 4] + light + viewZ * 0.018, 0.10, 1);
+    colors[cell] = points[i + 3] + Math.round(brightness * (LEVELS - 1));
+  }
+
+  context.drawImage(backdrop, 0, 0, width, height);
+  drawButterflies(seconds);
+  context.font = bouquetFont;
+  for (let row = 0; row < rows; row++) {
+    const y = Math.round((gridY + (row + 0.5) * cellHeight) * dpr) / dpr;
+    for (let col = 0; col < cols; col++) {
+      const cell = row * cols + col;
+      if (depth[cell] === -Infinity) continue;
+      const color = colors[cell];
+      const x = Math.round((gridX + (col + 0.5) * cellWidth) * dpr) / dpr;
+      context.fillStyle = palette[color];
+      context.fillText(glyphs[color], x, y);
+    }
+  }
+}
+
+const motion = matchMedia("(prefers-reduced-motion: reduce)");
+let animation;
+let start;
+function frame(now) {
+  start ??= now;
+  draw((now - start) / 1000);
+  animation = requestAnimationFrame(frame);
+}
+function resetView() {
+  cancelAnimationFrame(animation);
+  start = undefined;
+  resize();
+  draw(0);
+  if (!motion.matches) animation = requestAnimationFrame(frame);
+}
+addEventListener("resize", resetView);
+motion.addEventListener("change", resetView);
+resetView();
+</script>
+</body>
+</html>
